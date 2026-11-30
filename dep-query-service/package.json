@@ -1,0 +1,15 @@
+{
+  "name": "dep-query-service",
+  "version": "1.0.0",
+  "private": true,
+  "description": "本地只读依赖查询服务：发布控制端 + 多代理 + 全组共享缓存",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && tsc -p tests/tsconfig.json && node scripts/rename-tests.cjs",
+    "setup": "bash scripts/setup.sh",
+    "test": "bash scripts/run-tests.sh"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "version": "v1",
+  "routes": [
+    { "prefix": "dep/", "mirror": "mirrorA" },
+    { "prefix": "", "mirror": "mirrorB" }
+  ],
+  "mirrors": {
+    "mirrorA": { "base": "http://127.0.0.1:__PORT_A__" },
+    "mirrorB": { "base": "http://127.0.0.1:__PORT_B__" },
+    "mirrorC": { "base": "http://127.0.0.1:__PORT_C__" }
+  }
+}

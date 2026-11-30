@@ -1,0 +1,4 @@
+# mirrorB 内容（版本标记 B）
+name: lib
+mirror: mirrorB
+payload: common-from-B

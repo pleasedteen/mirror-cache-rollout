@@ -1,0 +1,4 @@
+# mirrorC 内容（版本标记 C）
+name: lib
+mirror: mirrorC
+payload: common-from-C

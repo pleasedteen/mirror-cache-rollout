@@ -1,0 +1,8 @@
+{
+  "id": "rel-demo",
+  "batches": [["node-1"], ["node-2"]],
+  "targetConfigs": {
+    "node-1": "__V2__",
+    "node-2": "__V2__"
+  }
+}
