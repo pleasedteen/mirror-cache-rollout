@@ -35,6 +35,46 @@ only-on-$M
 EOF
 done
 
+# ---------- 128 MiB 大对象夹具（流式读取/RSS 核对用） ----------
+# 内容由确定性 LCG 生成并带每镜像标记，三个镜像内容互不相同，可按字节复算校验。
+# 可用环境变量 BLOB_BYTES 覆盖大小（例如缩小到几 MiB 做快速冒烟）。
+BLOB_BYTES="${BLOB_BYTES:-$((128 * 1024 * 1024))}" node -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const out = process.argv[1];
+const total = Number(process.env.BLOB_BYTES);
+const seeds = { mirrorA: 0xa11ce, mirrorB: 0xb0b1e, mirrorC: 0xc0ffe };
+const block = Buffer.alloc(64 * 1024);
+for (const [mirror, seed] of Object.entries(seeds)) {
+  const file = path.join(out, mirror, "big/blob-128m.bin");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const stat = fs.existsSync(file) ? fs.statSync(file) : null;
+  if (stat && stat.size === total) {
+    console.log(`  跳过已存在且大小匹配的 ${mirror} 大对象 (${total} 字节)`);
+    continue;
+  }
+  let state = seed >>> 0;
+  let written = 0;
+  const marker = Buffer.from(`BIG-OBJECT-MIRROR=${mirror}\n`, "utf8");
+  const fd = fs.openSync(file, "w");
+  try {
+    while (written < total) {
+      for (let i = 0; i < block.length; i++) {
+        state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+        block[i] = state >>> 16;
+      }
+      if (written === 0) marker.copy(block, 0);
+      const n = Math.min(block.length, total - written);
+      fs.writeSync(fd, block, 0, n);
+      written += n;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  console.log(`  生成 ${mirror} 大对象: ${file} (${written} 字节)`);
+}
+' "$OUT"
+
 # ---------- 初始配置（起始版本 v1）：两个节点一致 ----------
 cat > "$OUT/config-v1.json" <<'EOF'
 {

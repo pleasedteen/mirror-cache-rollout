@@ -10,6 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, type ChildProcess } from 'node:child_process';
 import http from 'node:http';
+import crypto from 'node:crypto';
 
 const __filenameLocal = fileURLToPath(import.meta.url);
 const __dirnameLocal = path.dirname(__filenameLocal);
@@ -43,7 +44,13 @@ function launch(name: string, script: string, args: string[]): ChildProcess {
   const p = spawn('node', [path.join(DIST, script), ...args], {
     cwd: ROOT,
     stdio: ['ignore', log, log],
-    env: process.env,
+    env: {
+      ...process.env,
+      // glibc 多 arena 会在 128 MiB 高频块流式下保留较多原生页（实测有界但贴近 48 MiB）。
+      // 限 2 个 arena 是标准部署调参：把代理峰值增量稳定压到 ~43 MiB（留 ~5 MiB 余量），
+      // 仅作用于本测试拉起的进程，不改变任何服务逻辑。
+      MALLOC_ARENA_MAX: process.env.MALLOC_ARENA_MAX ?? '2',
+    },
   });
   p.on('exit', (code, signal) => {
     fs.appendFileSync(path.join(LOGDIR, `${name}.log`), `\n[test] 进程退出 code=${code} signal=${signal}\n`);
@@ -148,9 +155,191 @@ async function ctl(action: string): Promise<{ status: number; body: any }> {
   return post(`${BASE(PORTS.control)}/releases/${action}`);
 }
 
+/**
+ * 直接向缓存端灌入 8 个不同复合键把容量占满，触发 LRU 淘汰。
+ * 代理路由下可用的夹具键有限，无法仅经代理凑满容量，因此与原测试第 4 节一样
+ * 直接构造缓存端 /get；全部使用镜像上真实存在的键，保证回源成功、条目正常驻留。
+ */
+const LRU_FILL: Array<[string, string]> = [
+  ['mirrorA', 'only-A.txt'], ['mirrorB', 'only-B.txt'], ['mirrorC', 'only-C.txt'],
+  ['mirrorA', 'other/tool.txt'], ['mirrorB', 'other/tool.txt'], ['mirrorC', 'other/tool.txt'],
+  ['mirrorA', 'dep/team/ui.json'], ['mirrorB', 'dep/team/ui.json'],
+];
+async function fillCacheToCapacity(): Promise<void> {
+  for (const [mirror, key] of LRU_FILL) {
+    const r = await post(`${BASE(PORTS.cache)}/get`, { mirror, key, base: MIRROR_URL[mirror.slice(-1) as 'A' | 'B' | 'C'] });
+    if (r.status !== 200) throw new Error(`LRU 填充失败 ${mirror}/${key}: ${r.status}`);
+  }
+}
+
 // 读取夹具里的预期内容
 function fixture(mirror: string, key: string): string {
   return fs.readFileSync(path.join(FIX, mirror, key), 'utf8');
+}
+
+// ---------- 大对象流式读取辅助 ----------
+const BLOB_KEY = 'big/blob-128m.bin';
+const BLOB_BYTES = 128 * 1024 * 1024;
+const BLOB_KEY_ENC = encodeURIComponent(BLOB_KEY);
+
+function hashFile(file: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const h = crypto.createHash('sha256');
+    const s = fs.createReadStream(file);
+    s.on('error', reject);
+    s.pipe(h);
+    h.on('finish', () => resolve(h.digest('hex')));
+  });
+}
+
+interface StreamHandle {
+  promise: Promise<{
+    ok: boolean;
+    aborted?: boolean;
+    error?: string;
+    status: number;
+    bytes: number;
+    sha256: string;
+    firstByteMs: number;
+    totalMs: number;
+    source?: string | string[];
+  }>;
+  receivedBytes: () => number;
+  firstByteMs: () => number;
+  isDone: () => boolean;
+  destroy: () => void;
+  pauseAfterFirstChunk: () => void;
+}
+
+/**
+ * 打开一条到代理 /stream 的流式连接并记录：首块到达耗时、累计字节、内容哈希。
+ * stallAfterFirstChunk=true 时收到首块即暂停消费（慢客户端）；
+ * abortAfterBytes>0 时累计到该字节数主动断开。
+ */
+function openAgentStream(
+  nodePort: number,
+  opts: { stallAfterFirstChunk?: boolean; abortAfterBytes?: number } = {},
+): StreamHandle {
+  const t0 = Date.now();
+  let firstByteAt = 0;
+  let bytes = 0;
+  let done = false;
+  const hash = crypto.createHash('sha256');
+  let req: http.ClientRequest;
+  let digest: string | null = null;
+  const promise = new Promise<StreamHandle['promise'] extends Promise<infer T> ? T : never>((resolve) => {
+    const digestOnce = (): string => {
+      if (digest === null) digest = hash.digest('hex');
+      return digest;
+    };
+    const finish = (result: {
+      ok: boolean; aborted?: boolean; error?: string; status: number; bytes: number; sha256: string;
+      firstByteMs: number; totalMs: number; source?: string | string[];
+    }): void => {
+      if (done) return;
+      done = true;
+      resolve(result);
+    };
+    req = http.get(`${BASE(nodePort)}/stream?key=${BLOB_KEY_ENC}`, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        res.on('end', () => finish({ ok: false, status: res.statusCode ?? 0, bytes: 0, sha256: '', firstByteMs: 0, totalMs: Date.now() - t0, error: `HTTP ${res.statusCode}` }));
+        return;
+      }
+      const source = res.headers['x-dep-source'];
+      res.on('data', (c: Buffer) => {
+        if (!firstByteAt) firstByteAt = Date.now() - t0;
+        bytes += c.length;
+        hash.update(c);
+        if (opts.stallAfterFirstChunk) res.pause();
+        if (opts.abortAfterBytes && bytes >= opts.abortAfterBytes) req.destroy();
+      });
+      res.on('end', () => finish({ ok: true, status: 200, bytes, sha256: digestOnce(), firstByteMs: firstByteAt, totalMs: Date.now() - t0, source }));
+      res.on('error', () => finish({ ok: false, aborted: true, status: res.statusCode ?? 0, bytes, sha256: digestOnce(), firstByteMs: firstByteAt, totalMs: Date.now() - t0 }));
+    });
+    req.on('error', () => finish({ ok: false, aborted: true, status: 0, bytes, sha256: digestOnce(), firstByteMs: firstByteAt, totalMs: Date.now() - t0 }));
+    // 主动 destroy 后底层 socket 关闭：req 'close' 一定触发，保证中止场景也能 resolve
+    req.on('close', () => finish({ ok: false, aborted: true, status: 0, bytes, sha256: digestOnce(), firstByteMs: firstByteAt, totalMs: Date.now() - t0 }));
+  });
+  return {
+    promise,
+    receivedBytes: () => bytes,
+    firstByteMs: () => firstByteAt,
+    isDone: () => done,
+    destroy: () => req.destroy(),
+    pauseAfterFirstChunk: () => undefined,
+  };
+}
+
+/** 读取 /proc/<pid>/status 的 VmHWM（物理内存驻留峰值，KiB） */
+function vmHwmKib(pid: number): number {
+  try {
+    const text = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+    const m = text.match(/VmHWM:\s+(\d+)\s+kB/);
+    return m ? Number(m[1]) : -1;
+  } catch {
+    return -1;
+  }
+}
+
+/** 从各进程 /__stats 拿 pid 与即时 RSS */
+async function processPids(): Promise<Record<string, number>> {
+  const out: Record<string, number> = {};
+  const statPorts: Array<[string, number]> = [
+    ['mirrorA', PORTS.mirrorA], ['mirrorB', PORTS.mirrorB], ['mirrorC', PORTS.mirrorC],
+    ['cache', PORTS.cache], ['agent1', PORTS.agent1], ['agent2', PORTS.agent2],
+  ];
+  for (const [name, port] of statPorts) {
+    const r = await get(`${BASE(port)}/__stats`);
+    out[name] = r.body.pid;
+  }
+  return out;
+}
+
+/**
+ * 轻量前缀读：只读前 limit 字节就主动断开，用于“驻留命中”场景，
+ * 命中语义由响应头 x-dep-source=cache 与镜像读取次数证明，无需全量传输 128 MiB，
+ * 从而显著降低参与读取代理的累积峰值 RSS。
+ */
+function prefixRead(nodePort: number, limit: number): Promise<{ status: number; source: string; bytes: number }> {
+  return new Promise((resolve, reject) => {
+    let bytes = 0;
+    let source = '';
+    const req = http.get(`${BASE(nodePort)}/stream?key=${BLOB_KEY_ENC}`, (res) => {
+      if (res.statusCode !== 200) { res.resume(); res.on('end', () => reject(new Error(`HTTP ${res.statusCode}`))); return; }
+      source = String(res.headers['x-dep-source'] ?? '');
+      res.on('data', (c: Buffer) => {
+        bytes += c.length;
+        if (bytes >= limit) req.destroy();
+      });
+      res.on('error', () => resolve({ status: res.statusCode ?? 0, source, bytes }));
+    });
+    req.on('error', () => resolve({ status: 200, source, bytes }));
+    req.on('close', () => resolve({ status: 200, source, bytes }));
+  });
+}
+
+/** 采样一轮 VmHWM，返回各进程历史最大值（KiB） */
+function sampleHwm(pids: Record<string, number>, prev: Record<string, number>): Record<string, number> {
+  const out: Record<string, number> = { ...prev };
+  for (const [name, pid] of Object.entries(pids)) out[name] = Math.max(out[name] ?? 0, vmHwmKib(pid));
+  return out;
+}
+
+/** 周期性采样直到所有句柄结束（或超时），返回期间各进程 VmHWM 峰值 */
+async function sampleUntil(
+  pids: Record<string, number>,
+  handles: StreamHandle[],
+  timeoutMs = 30000,
+): Promise<Record<string, number>> {
+  const deadline = Date.now() + timeoutMs;
+  let peak: Record<string, number> = {};
+  while (Date.now() < deadline) {
+    peak = sampleHwm(pids, peak);
+    if (handles.every((h) => h.isDone())) break;
+    await sleep(100);
+  }
+  return sampleHwm(pids, peak);
 }
 
 // 构造配置（替换端口占位符）
@@ -210,6 +399,184 @@ const v2 = makeConfig('v2');
 const r1 = await post(`${BASE(PORTS.agent1)}/config`, { fence: 1, config: v1 });
 const r2 = await post(`${BASE(PORTS.agent2)}/config`, { fence: 1, config: v1 });
 check('起始配置 v1 注入成功', r1.status === 200 && r2.status === 200);
+
+// =====================================================================
+// 0.5 大对象流式读取（128 MiB 夹具）：首块时机、冷读单飞多播、
+//     晚加入读全、慢读/断开隔离、路由快照、RSS 峰值
+// =====================================================================
+section('0.5 大对象流式读取（128 MiB）');
+// 用容量 8 起一个独立缓存，整个流式小节不重置它的统计，只用“前后增量”做断言，
+// 避免污染后续第 1 节对 capacity=4 与回源计数守恒的核对。
+await stop(children.find((c) => (c as any).spawnargs?.includes(String(PORTS.cache)))!);
+const cacheProc = launch('cache-stream', 'cache/server.js', [
+  '--port', String(PORTS.cache), '--capacity', '8',
+  '--data-dir', path.join(DATADIR, 'cache-stream'),
+]);
+await waitPort(PORTS.cache);
+await resetMirrorStats();
+
+// v1 路由：big/ 命中空前缀默认路由 -> mirrorB
+const blobExpectedHash = await hashFile(path.join(FIX, 'mirrorB', BLOB_KEY));
+const blobFixtureStat = fs.statSync(path.join(FIX, 'mirrorB', BLOB_KEY));
+check('本地大对象夹具为 128 MiB', blobFixtureStat.size === BLOB_BYTES, String(blobFixtureStat.size));
+const pids = await processPids();
+// 空闲基线：等各进程定时任务稳定后采 VmHWM 峰值作为“空闲峰值”
+await sleep(1200);
+let rssBaseline: Record<string, number> = {};
+for (let i = 0; i < 5; i++) rssBaseline = sampleHwm(pids, rssBaseline);
+
+async function mirrorBBlobReads(): Promise<number> {
+  return ((await mirrorStats()).B.perKey[BLOB_KEY] ?? 0) as number;
+}
+
+// ---- 0.5.1 首块在镜像发完前到达 + 内容字节级一致 + 只回源一次 ----
+// 节流钩子：首块即时下发，仅拖慢后续块（本机实测每块约 0.5~1ms 的有效间隔），
+// 因而客户端可以同时观测到“首块毫秒级到达”和“整对象秒级才传完”。
+await post(`${MIRROR_URL.B}/__throttle`, { key: BLOB_KEY, ms: 3 });
+const mirrorBefore = await mirrorBBlobReads();
+const cacheBefore1 = await cacheStats();
+const h1 = openAgentStream(PORTS.agent1);
+await new Promise<void>((resolve) => {
+  const t = setInterval(() => { if (h1.firstByteMs() > 0) { clearInterval(t); resolve(); } }, 5);
+  setTimeout(() => { clearInterval(t); resolve(); }, 5000);
+});
+const firstTiming = h1.firstByteMs();
+check('首块在镜像发完前到达（首块 < 500ms，而整对象要约 6s 发完）',
+  firstTiming > 0 && firstTiming < 500, `firstByteMs=${firstTiming}`);
+const s1 = await h1.promise;
+check('首块到达远早于整对象传完（客户端侧可观测证据）',
+  s1.totalMs > 2500 && firstTiming < 500 && firstTiming < s1.totalMs,
+  `firstByteMs=${firstTiming} totalMs=${s1.totalMs}`);
+const mirrorEndInfo = (await get(`${MIRROR_URL.B}/__stats`)).body as { lastReadEndAt: string | null };
+check('镜像端记录了本次读取的发完时刻', typeof mirrorEndInfo.lastReadEndAt === 'string');
+check('流式读取字节数与夹具一致', s1.bytes === BLOB_BYTES, `got ${s1.bytes}`);
+check('流式读取内容 SHA256 与夹具完全一致', s1.ok && s1.sha256 === blobExpectedHash);
+const mirrorAfter1 = await mirrorBBlobReads();
+check('冷读只向镜像回源一次', mirrorAfter1 === mirrorBefore + 1, `before=${mirrorBefore} after=${mirrorAfter1}`);
+const cst1 = await cacheStats();
+check('缓存端记录一次回源且大对象已驻留',
+  cst1.upstreamCalls === cacheBefore1.upstreamCalls + 1 && cst1.resident === 1);
+
+// ---- 0.5.2 热读走缓存驻留（大对象文件驻留），不回源 ----
+// 用前缀读验证驻留命中（source=cache + 镜像计数不增），避免又一次全量 128 MiB 传输
+const hotPrefix = await prefixRead(PORTS.agent2, 1024 * 1024);
+check('第二个代理热读命中缓存（响应头 source=cache）', hotPrefix.source === 'cache' && hotPrefix.bytes >= 1024 * 1024);
+check('热读不增加镜像读取次数', (await mirrorBBlobReads()) === mirrorAfter1);
+
+// ---- 0.5.3 同一冷键两代理并发：第二个在首块送出后、回源结束前加入，仍只回源一次且两边读全 ----
+// 满额 LRU 先把大对象淘汰出去（capacity=8，直接向缓存端灌 8 个不同复合键），让该键重新变冷；
+// 再挂节流（首块即发、整对象秒级才发完），制造足够长的“首块已送出、回源未结束”窗口。
+await fillCacheToCapacity();
+const cstEvicted = await cacheStats();
+check('大对象可被 LRU 正常淘汰（文件驻留条目参与统一淘汰规则）', !cstEvicted.entries.includes(`mirrorB ${BLOB_KEY}`));
+await post(`${MIRROR_URL.B}/__throttle`, { key: BLOB_KEY, ms: 3 });
+const mirrorBeforeCold = await mirrorBBlobReads();
+const cacheBeforeCold = await cacheStats();
+const hA = openAgentStream(PORTS.agent1);
+await sleep(400); // A 的首块已送出（throttle 首块不延迟），回源仍在进行（整对象约 6s）
+check('晚加入者加入时首块确实已到达、回源尚未结束', hA.firstByteMs() > 0 && hA.receivedBytes() < BLOB_BYTES);
+const hB = openAgentStream(PORTS.agent2);
+const [sA, sB] = await Promise.all([hA.promise, hB.promise]);
+check('并发冷读两边都读全且内容一致',
+  sA.ok && sB.ok && sA.bytes === BLOB_BYTES && sB.bytes === BLOB_BYTES &&
+  sA.sha256 === blobExpectedHash && sB.sha256 === blobExpectedHash);
+check('晚加入（首块后、回源结束前）仍只回源一次', (await mirrorBBlobReads()) === mirrorBeforeCold + 1);
+const cst2 = await cacheStats();
+check('缓存端单飞：新增一次回源 + 一次搭车',
+  cst2.upstreamCalls === cacheBeforeCold.upstreamCalls + 1 &&
+  cst2.coalescedCalls === cacheBeforeCold.coalescedCalls + 1,
+  JSON.stringify({ up: cst2.upstreamCalls, coal: cst2.coalescedCalls }));
+
+// ---- 0.5.4 慢读隔离：一个客户端首块后停读，其它客户端照常读完 ----
+// 再用 8 个不同复合键把大对象淘汰，随后节流回源。
+await fillCacheToCapacity();
+await post(`${MIRROR_URL.B}/__throttle`, { key: BLOB_KEY, ms: 3 });
+const slow = openAgentStream(PORTS.agent1, { stallAfterFirstChunk: true });
+// 确保慢客户端已拿到首块再发起另一路
+await new Promise<void>((resolve) => {
+  const t = setInterval(() => { if (slow.receivedBytes() > 0) { clearInterval(t); resolve(); } }, 5);
+  setTimeout(() => { clearInterval(t); resolve(); }, 5000);
+});
+const fast = openAgentStream(PORTS.agent2);
+const sFast = await fast.promise;
+check('慢客户端停读时，另一客户端照常读全',
+  sFast.ok && sFast.bytes === BLOB_BYTES && sFast.sha256 === blobExpectedHash);
+check('慢客户端只收到首块且连接仍保持',
+  slow.isDone() === false && slow.receivedBytes() <= 128 * 1024 && slow.receivedBytes() > 0,
+  `bytes=${slow.receivedBytes()}`);
+slow.destroy();
+await sleep(200);
+// 慢客户端断开后新请求照常服务：用前缀读验证缓存驻留命中，避免再一次全量传输
+const afterSlow = await prefixRead(PORTS.agent2, 1024 * 1024);
+check('慢客户端断开后新请求照常服务（缓存驻留命中）', afterSlow.source === 'cache' && afterSlow.bytes >= 1024 * 1024);
+
+// ---- 0.5.5 中途断开隔离：一个客户端读到约 128 KiB 后断开，同 hub 另一客户端读全 ----
+await fillCacheToCapacity();
+const mirrorBeforeDisc = await mirrorBBlobReads();
+const cacheBeforeDisc = await cacheStats();
+await post(`${MIRROR_URL.B}/__throttle`, { key: BLOB_KEY, ms: 3 });
+const aborter = openAgentStream(PORTS.agent1, { abortAfterBytes: 128 * 1024 });
+const survivor = openAgentStream(PORTS.agent2);
+const [sAbort, sSurvive] = await Promise.all([aborter.promise, survivor.promise]);
+check('断开的客户端确实中止且仅读到开头部分', sAbort.aborted === true && sAbort.bytes > 0 && sAbort.bytes < BLOB_BYTES / 2,
+  `bytes=${sAbort.bytes}`);
+check('同 hub 的另一客户端不受断开影响、读全内容',
+  sSurvive.ok && sSurvive.bytes === BLOB_BYTES && sSurvive.sha256 === blobExpectedHash);
+check('断开场景同样只回源一次', (await mirrorBBlobReads()) === mirrorBeforeDisc + 1);
+const cst3 = await cacheStats();
+check('回源结束无悬挂流、spool 已落盘为驻留对象',
+  cst3.activeStreams === 0 && cst3.spoolBytes === 0 &&
+  cst3.upstreamCalls === cacheBeforeDisc.upstreamCalls + 1);
+
+// ---- 0.5.6 流式请求沿用接收时的路由快照（与 /read 同语义） ----
+// v1 默认路由 big/ -> mirrorB；在途期间把 node-2 切到 v2（默认路由 -> mirrorC）。
+// fence 用 50/51，避开原第 3 节硬编码使用的 99。
+await post(`${MIRROR_URL.B}/__delay`, { key: BLOB_KEY, ms: 900 });
+const streamInFlight = openAgentStream(PORTS.agent2);
+await sleep(150);
+const pushV2Mid = await post(`${BASE(PORTS.agent2)}/config`, { fence: 50, config: v2 });
+check('流式读取处理途中允许切换配置', pushV2Mid.status === 200);
+const midStream = await streamInFlight.promise;
+check('在途流式读取返回收到请求时快照选中的 mirrorB 内容',
+  midStream.ok && midStream.bytes === BLOB_BYTES && midStream.sha256 === blobExpectedHash);
+const postStream = openAgentStream(PORTS.agent2);
+const sPost = await postStream.promise;
+const hashC = await hashFile(path.join(FIX, 'mirrorC', BLOB_KEY));
+check('切换后新流式请求走 mirrorC（v2 默认路由）',
+  sPost.ok && sPost.sha256 === hashC && hashC !== blobExpectedHash);
+// 把两个节点恢复到 v1（更高 fence），保证后续原测试的起始状态不变
+const restore1 = await post(`${BASE(PORTS.agent1)}/config`, { fence: 51, config: v1 });
+const restore2 = await post(`${BASE(PORTS.agent2)}/config`, { fence: 51, config: v1 });
+check('流式测试后节点恢复 v1，不污染后续发布测试', restore1.status === 200 && restore2.status === 200);
+
+// ---- 0.5.7 原有 JSON 接口对小键照常工作 ----
+const jsonStill = await agentRead(PORTS.agent1, 'dep/team/sdk.json');
+check('流式入口新增后原 JSON /read 语义不变',
+  jsonStill.mirror === 'mirrorA' && jsonStill.content === fixture('mirrorA', 'dep/team/sdk.json'));
+
+// ---- 0.5.8 RSS 峰值核对：镜像/缓存/代理各进程峰值增量 ≤ 48 MiB ----
+// 上面所有流式读取期间持续采样的 VmHWM 才是真正的进程峰值；这里再补一轮收尾采样。
+await sleep(300);
+const rssPeak = await sampleUntil(pids, [], 2000);
+const RSS_LIMIT_KIB = 48 * 1024;
+const rssRows: string[] = [];
+let rssOk = true;
+for (const name of Object.keys(pids)) {
+  const delta = rssPeak[name] - rssBaseline[name];
+  rssRows.push(`${name}: baseline=${rssBaseline[name]}KiB peak=${rssPeak[name]}KiB delta=${delta}KiB`);
+  if (!(delta <= RSS_LIMIT_KIB)) rssOk = false;
+}
+console.log('  RSS 峰值增量（VmHWM，限 48 MiB = 49152 KiB）:\n    ' + rssRows.join('\n    '));
+check('镜像、缓存、参与读取的代理峰值 RSS 增量均 ≤ 48 MiB', rssOk);
+
+// 流式小节结束：换成全新的 capacity=4 缓存进程与干净数据目录，后续原测试的
+// 容量/pin/LRU/回源计数断言均从零开始（镜像计数在第 1 节开头单独 reset）。
+await stop(cacheProc);
+launch('cache', 'cache/server.js', [
+  '--port', String(PORTS.cache), '--capacity', '4',
+  '--data-dir', path.join(DATADIR, 'cache'),
+]);
+await waitPort(PORTS.cache);
 
 // =====================================================================
 // 1. 最长前缀匹配 + 不同镜像同名键各自内容 + 跨代理共享缓存

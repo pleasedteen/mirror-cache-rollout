@@ -11,8 +11,10 @@
  *   complete                      全部核实后确认完成
  *   rollback                      回退到各节点起始版本
  *   read --url <agent地址> --key <键>   手工向代理发起一次读取
+ *   stream --url <agent地址> --key <键> [--out <文件>]  流式读取大对象
  */
 import fs from 'node:fs';
+import http from 'node:http';
 import { parseArgs } from '../common/util';
 import { getJson, postJson, request } from '../common/http';
 
@@ -105,8 +107,35 @@ async function main(): Promise<void> {
       process.stdout.write(r.body + '\n');
       break;
     }
+    case 'stream': {
+      if (!args.url || !args.key) fail('需要 --url <agent地址> --key <键>');
+      const target = new URL(`${args.url.replace(/\/$/, '')}/stream?key=${encodeURIComponent(args.key)}`);
+      await new Promise<void>((resolve, reject) => {
+        const out = args.out ? fs.createWriteStream(args.out) : process.stdout;
+        const r = http.request(
+          { hostname: target.hostname, port: target.port, path: target.pathname + target.search, method: 'GET' },
+          (resp) => {
+            if (resp.statusCode !== 200) {
+              const chunks: Buffer[] = [];
+              resp.on('data', (c) => chunks.push(c));
+              resp.on('end', () => reject(new Error(`流式读取失败(${resp.statusCode}): ${Buffer.concat(chunks).toString('utf8')}`)));
+              return;
+            }
+            console.error(`✔ 流式响应头: source=${resp.headers['x-dep-source']} mirror=${resp.headers['x-dep-mirror']} length=${resp.headers['content-length'] ?? '?'}`);
+            resp.on('error', reject);
+            out.on('error', reject);
+            resp.pipe(out);
+            out.on('finish', resolve);
+          },
+        );
+        r.on('error', reject);
+        r.end();
+      });
+      if (args.out) console.error(`✔ 已写入 ${args.out}`);
+      break;
+    }
     default:
-      fail(`未知命令: ${cmd ?? '(空)'}。可用: submit/status/push/verify/advance/pause/resume/complete/rollback/read`);
+      fail(`未知命令: ${cmd ?? '(空)'}。可用: submit/status/push/verify/advance/pause/resume/complete/rollback/read/stream`);
   }
 }
 

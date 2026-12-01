@@ -4,9 +4,9 @@
 
 | 组件 | 入口 | 职责 |
 | --- | --- | --- |
-| 镜像端 ×N | `dist/mirror/server.js` | 只读静态文件服务，按镜像夹具目录提供键内容，统计每键读取次数 |
-| 缓存端 | `dist/cache/server.js` | 全组共享缓存：复合键 `(mirror,key)`、LRU、容量上限、冷读单飞、发布期驻留保护（pin） |
-| 代理端 ×N | `dist/agent/server.js` | 收请求时捕获配置快照做最长前缀匹配，经缓存端取数；fence 单调防护；配置本地持久化 |
+| 镜像端 ×N | `dist/mirror/server.js` | 只读静态文件服务，按镜像夹具目录提供键内容，统计每键读取次数；`/stream` 分块流式读大对象 |
+| 缓存端 | `dist/cache/server.js` | 全组共享缓存：复合键 `(mirror,key)`、LRU、容量上限、冷读单飞、发布期驻留保护（pin）；大对象磁盘 spool 多播 |
+| 代理端 ×N | `dist/agent/server.js` | 收请求时捕获配置快照做最长前缀匹配，经缓存端取数；fence 单调防护；配置本地持久化；`/stream` 大对象流式入口 |
 | 控制端 | `dist/control/server.js` | 单发布状态机：提交/推进/暂停/继续/核实/完成/回退，状态原子落盘，崩溃可接手 |
 | 值班 CLI | `dist/cli/ctl.js` | 面向值班人员的命令行 |
 
@@ -17,9 +17,11 @@ bash scripts/run-tests.sh
 ```
 
 - 依赖安装**单独计时**输出；
-- 测试本体由 `timeout 80s` 强制限制（本机实测约 4–6 秒）；
-- 覆盖 58 项断言：分批发布、暂停继续、应答丢失、控制端崩溃与双故障接手、
-  回退到起始版本、迟到请求拒绝、最长前缀匹配、共享缓存单飞、发布期 pin 与 LRU 回归。
+- 测试本体由 `timeout 80s` 强制限制（本机实测约 45 秒）；
+- 覆盖 86 项断言：分批发布、暂停继续、应答丢失、控制端崩溃与双故障接手、
+  回退到起始版本、迟到请求拒绝、最长前缀匹配、共享缓存单飞、发布期 pin 与 LRU 回归，
+  以及 128 MiB 大对象流式读取（首块时机、冷读多播单飞、晚加入读全、慢读/断开隔离、
+  路由快照、峰值 RSS ≤ 48 MiB）。
 
 ## 手动启动与核对
 
@@ -34,6 +36,8 @@ bash scripts/start-all.sh       # 拉起 3 镜像 + 缓存 + 2 代理 + 控制�
 
 ```bash
 node dist/cli/ctl.js read --url http://127.0.0.1:9401 --key dep/team/sdk.json
+# 大对象流式读取（可落盘，避免整对象进内存）
+node dist/cli/ctl.js stream --url http://127.0.0.1:9401 --key big/blob-128m.bin --out run/blob.bin
 node dist/cli/ctl.js submit --plan run/plan.json
 node dist/cli/ctl.js status      # 各节点实际生效版本；无法核实时显示“待确认”
 node dist/cli/ctl.js verify
@@ -48,8 +52,8 @@ bash scripts/stop-all.sh
 核对镜像读取次数与全组缓存驻留数：
 
 ```bash
-curl -s http://127.0.0.1:9201/__stats   # mirrorA：totalReads / perKey 每键读取次数
-curl -s http://127.0.0.1:9300/__stats   # 缓存：capacity/resident/pinned/upstreamCalls/coalescedCalls
+curl -s http://127.0.0.1:9201/__stats   # mirrorA：totalReads/streamReads/perKey/lastReadEndAt/pid/rssBytes
+curl -s http://127.0.0.1:9300/__stats   # 缓存：capacity/resident/pinned/upstreamCalls/coalescedCalls/streamReads/activeStreams/spoolBytes
 ```
 
 ## 关键语义如何保证
@@ -100,19 +104,39 @@ curl -s http://127.0.0.1:9300/__stats   # 缓存：capacity/resident/pinned/upst
   这样切换后走旧镜像的热读、回退后恢复旧路由的热读都能立即命中。
   `complete`/`rollback` 终态时 `/__release/end` 解除 pin，恢复常态淘汰。
 
+### 6. 大对象流式读取（`/stream`，原 JSON `/read` 完全保留）
+
+- **入口与快照**：代理新增 `GET /stream?key=...`，与 `/read` 在同一处**同步捕获配置快照**，
+  路由匹配、镜像地址全程只看该快照；处理途中配置切换不影响在途流式请求。
+- **首块早到**：镜像端 `/stream/<key>` 用 64 KiB 块的拉模式泵，响应头与首块立即下发，
+  不等整对象读完；缓存端收到上游首块即转发，故首块在镜像把整对象发完之前到达客户端。
+- **冷读单飞多播（磁盘 spool）**：同一复合键的首个冷读只向镜像发起一次流式回源，
+  响应块先落缓存端本地 spool 文件（不进堆），再分发给订阅者。后到的订阅者——
+  哪怕在首块已送出、回源尚未结束时才加入——打开同一 spool 文件从第 0 字节追读，
+  因此两边都读全、镜像只被读一次；统计上仍是一次 `upstream` + 一次 `coalesced`。
+- **慢读/断开隔离**：每个订阅者独立文件描述符 + 独立背压泵，慢客户端只阻塞自己，
+  不影响同 hub 的其他读者；任一客户端断开仅摘除自己的订阅者，回源与其他读者照常读完。
+  泵的所有等待点都可被连接关闭中止，不会留下悬挂引用（hub 引用计数归零即摘除）。
+- **驻留规则不变**：小对象（≤ `--inline-bytes`，默认 1 MiB）仍以内联字符串驻留；
+  大对象以 spool 落盘后的文件驻留，LRU/pin 仍按“条目数”计数，规则与容量上限完全沿用，
+  命中时分块从文件读出、进程内不保留对象副本。原 JSON `/get`、`/read` 的响应结构与语义不变。
+- **内存有界**：流式全程每连接在途缓冲仅数十 KiB，128 MiB 对象不会整体进入任一进程内存；
+  测试用 `/proc/<pid>/status` 的 `VmHWM` 核对镜像、缓存、参与读取的代理相对各自空闲峰值
+  RSS 增量均 ≤ 48 MiB（测试进程以 `MALLOC_ARENA_MAX=2` 约束 glibc 多 arena 原生页保留）。
+
 ## 目录结构
 
 ```
 src/
-  common/      HTTP 封装、原子写、路由匹配、类型
-  mirror/      镜像端（只读 + 读取计数 + 测试延迟钩子）
-  cache/       共享缓存端（LRU + single-flight + pin）
-  agent/       代理端（快照读取 + fence 防护 + 本地持久化）
+  common/      HTTP 封装（含流式 openStream）、原子写、路由匹配、类型
+  mirror/      镜像端（只读 + 读取计数 + 延迟/节流测试钩子 + /stream 拉模式泵）
+  cache/       共享缓存端（LRU + single-flight 多播 + pin + 大对象磁盘 spool）
+  agent/       代理端（快照读取/流式 + fence 防护 + 本地持久化）
   control/     控制端（发布状态机 + 基线/状态持久化）
-  cli/         ctl 值班命令行
-tests/e2e.ts   端到端测试（58 项断言）
+  cli/         ctl 值班命令行（read / stream）
+tests/e2e.ts   端到端测试（86 项断言，含 128 MiB 流式与峰值 RSS 核对）
 scripts/       setup / start-all / stop-all / run-tests
-fixtures/      三个内容互不相同的镜像夹具（setup.sh 生成）
+fixtures/      三个内容互不相同的镜像夹具（setup.sh 生成，含 128 MiB 大对象 big/blob-128m.bin）
 ```
 
 ## 端口约定（本地演示）

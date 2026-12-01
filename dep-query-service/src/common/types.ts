@@ -24,6 +24,9 @@ export interface CacheGetRequest {
   base: string;
 }
 
+/** 流式取数请求体与普通取数同构，复用复合键与回源地址 */
+export type CacheStreamRequest = CacheGetRequest;
+
 export interface CacheGetResponse {
   mirror: string;
   key: string;

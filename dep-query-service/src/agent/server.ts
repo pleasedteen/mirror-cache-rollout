@@ -17,7 +17,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs, atomicWriteJson, readJsonOr, ensureDir, sleep } from '../common/util';
-import { postJson, readJsonBody, request, sendJson, startServer, waitHealthy } from '../common/http';
+import { openStream, postJson, readJsonBody, request, sendJson, startServer, waitHealthy } from '../common/http';
 import { matchRoute } from '../common/routing';
 import type { AgentConfig, AgentReadResponse, CacheGetResponse, EffectiveResponse } from '../common/types';
 
@@ -41,6 +41,7 @@ let state: PersistedState = readJsonOr<PersistedState>(stateFile, { fence: 0, co
 
 const stats = {
   totalReads: 0,
+  streamReads: 0,
   cacheHits: 0,
   upstreamReads: 0,
   coalescedReads: 0,
@@ -105,7 +106,11 @@ const server = startServer(async (req, res, url) => {
   }
 
   if (req.method === 'GET' && url.pathname === '/__stats') {
-    sendJson(res, 200, { nodeId, ...stats, currentFence: state.fence, currentVersion: state.config?.version ?? null });
+    sendJson(res, 200, {
+      nodeId, ...stats, currentFence: state.fence,
+      currentVersion: state.config?.version ?? null,
+      pid: process.pid, rssBytes: process.memoryUsage().rss,
+    });
     return;
   }
 
@@ -161,6 +166,80 @@ const server = startServer(async (req, res, url) => {
       content: cacheResp.content,
     };
     sendJson(res, 200, out);
+    return;
+  }
+
+  // 大对象流式读取：与 /read 同一处同步捕获快照，路由全程只看快照
+  if (req.method === 'GET' && url.pathname === '/stream') {
+    const key = url.searchParams.get('key') ?? '';
+    if (!key) {
+      sendJson(res, 400, { error: '缺少 key 查询参数' });
+      return;
+    }
+    // ★ 与 /read 完全一致：收到请求的瞬间捕获配置快照
+    const snap: PersistedState = state;
+    if (!snap.config) {
+      sendJson(res, 503, { error: '节点尚未收到任何配置' });
+      return;
+    }
+    const rule = matchRoute(snap.config, key);
+    if (!rule) {
+      sendJson(res, 404, { error: `键 ${key} 无匹配路由（版本 ${snap.config.version}）` });
+      return;
+    }
+    const mirrorName = rule.mirror;
+    const endpoint = snap.config.mirrors[mirrorName];
+    if (!endpoint) {
+      sendJson(res, 502, { error: `快照中缺少镜像地址: ${mirrorName}` });
+      return;
+    }
+
+    stats.totalReads++;
+    stats.streamReads++;
+    if (!cacheUrl) {
+      sendJson(res, 502, { error: '未配置缓存端地址' });
+      return;
+    }
+    let upstream: Awaited<ReturnType<typeof openStream>>;
+    try {
+      upstream = await openStream(
+        'POST',
+        `${cacheUrl}/stream`,
+        { mirror: mirrorName, key, base: endpoint.base },
+        30000,
+      );
+    } catch (err) {
+      sendJson(res, 502, { error: `取数失败: ${String((err as Error).message ?? err)}` });
+      return;
+    }
+    if (!upstream.stream) {
+      res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(upstream.errorBody);
+      return;
+    }
+    // 首块透传：响应头立刻下发，之后按缓存端的块节奏转发，全程不缓冲整对象
+    res.writeHead(upstream.status, {
+      'content-type': 'application/octet-stream',
+      ...(upstream.headers['content-length']
+        ? { 'content-length': upstream.headers['content-length'] }
+        : {}),
+      'x-dep-node': nodeId,
+      'x-dep-mirror': mirrorName,
+      'x-dep-key': key,
+      'x-dep-version': snap.config.version,
+      'x-dep-fence': String(snap.fence),
+      'x-dep-source': String(upstream.headers['x-dep-source'] ?? ''),
+    });
+    // 慢客户端背压由管道自然传播回缓存端与镜像端；断开则拆除上游连接
+    upstream.stream.on('data', (chunk: Buffer) => {
+      if (!res.write(chunk)) upstream.stream!.pause();
+    });
+    res.on('drain', () => upstream.stream!.resume());
+    upstream.stream.on('end', () => res.end());
+    upstream.stream.on('error', (err) => res.destroy(err));
+    res.on('close', () => {
+      if (!res.writableEnded) upstream.stream!.destroy();
+    });
     return;
   }
 

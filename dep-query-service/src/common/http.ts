@@ -92,6 +92,59 @@ export async function getJson<T = unknown>(url: string, timeoutMs?: number): Pro
   return JSON.parse(r.body) as T;
 }
 
+export interface StreamResponse {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  /** 成功（2xx）时为响应消息流；失败时消息体已被收集成字符串 */
+  stream?: http.IncomingMessage;
+  errorBody?: string;
+}
+
+/**
+ * 打开一个流式 HTTP 请求并在收到响应头时即返回（不缓冲消息体），
+ * 保证上游首块可以原样向下游透传。失败响应（非 2xx）会收集消息体后返回。
+ * 在途缓冲由文件顶部的 setDefaultHighWaterMark 统一压低。
+ */
+export function openStream(
+  method: string,
+  url: string,
+  body?: unknown,
+  timeoutMs = 30000,
+): Promise<StreamResponse> {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+    const req = http.request(
+      {
+        hostname: u.hostname,
+        port: u.port,
+        path: u.pathname + u.search,
+        method,
+        headers: payload ? { 'content-type': 'application/json', 'content-length': payload.length } : {},
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 200 && status < 300) {
+          resolve({ status, headers: res.headers, stream: res });
+          return;
+        }
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () =>
+          resolve({ status, headers: res.headers, errorBody: Buffer.concat(chunks).toString('utf8') }),
+        );
+        res.on('error', reject);
+      },
+    );
+    req.on('error', reject);
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error(`流式请求超时(${timeoutMs}ms): ${url}`));
+    });
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
 export async function postJson(url: string, body: unknown, timeoutMs?: number): Promise<HttpResponse> {
   return request('POST', url, body, timeoutMs);
 }
