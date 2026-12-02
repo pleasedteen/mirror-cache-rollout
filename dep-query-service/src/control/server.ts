@@ -19,7 +19,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { parseArgs, atomicWriteJson, readJsonOr, ensureDir, nowIso } from '../common/util';
+import { parseArgs, atomicWriteJson, readJsonOr, ensureDir, nowIso, sleep } from '../common/util';
 import { getJson, postJson, readJsonBody, sendJson, startServer, waitHealthy } from '../common/http';
 import type { AgentConfig, EffectiveResponse } from '../common/types';
 
@@ -63,6 +63,8 @@ interface ReleaseEvent {
 
 interface ReleaseState {
   id: string;
+  /** 缓存保护轮次号：全局单调递增，复用发布 ID 时仍取新值，用于识别迟到的旧轮通知 */
+  epoch: number;
   createdAt: string;
   updatedAt: string;
   status: ReleaseStatus;
@@ -80,9 +82,18 @@ interface RegistryEntry {
   lastRegisterAt: string;
 }
 
+interface ActiveReleaseView {
+  active: boolean;
+  epoch: number | null;
+  releaseId: string | null;
+  pinned: string[];
+}
+
 const stateFile = path.join(dataDir, 'release.json');
 const registryFile = path.join(dataDir, 'nodes.json');
 const baselineFile = path.join(dataDir, 'baseline.json');
+/** 下一个缓存保护轮次号；持久化保证重启后仍单调递增 */
+const epochFile = path.join(dataDir, 'release-seq.json');
 let registry = readJsonOr<Record<string, RegistryEntry>>(registryFile, {});
 let release = readJsonOr<ReleaseState | null>(stateFile, null);
 /**
@@ -91,6 +102,12 @@ let release = readJsonOr<ReleaseState | null>(stateFile, null);
  * 而不是回到上一轮发布的版本。
  */
 let baseline = readJsonOr<Record<string, NodeSnapshot>>(baselineFile, {});
+let epochSeq = readJsonOr<{ next: number }>(epochFile, { next: 1 }).next;
+if (!Number.isInteger(epochSeq) || epochSeq < 1) epochSeq = 1;
+
+function saveEpochSeq(): void {
+  atomicWriteJson(epochFile, { next: epochSeq });
+}
 
 function saveRegistry(): void {
   atomicWriteJson(registryFile, registry);
@@ -149,7 +166,11 @@ async function pushToNode(rel: ReleaseState, nr: NodeRuntime, config: AgentConfi
     return;
   }
   try {
-    const r = await postJson(`${entry.url}/config`, { fence, config }, 2500);
+    const r = await postJson(
+      `${entry.url}/config`,
+      { fence, epoch: rel.epoch, config },
+      2500,
+    );
     if (r.status === 200) {
       nr.status = rel.phase === 'rollback' ? 'rollback_pending' : 'pending';
       nr.lastError = null;
@@ -208,13 +229,102 @@ async function verifyBatch(rel: ReleaseState, batch: NodeRuntime[]): Promise<boo
   return batch.every((n) => (rel.phase === 'rollback' ? isRollbackVerified(n) : isVerified(n)));
 }
 
-async function notifyCacheReleaseEnd(rel: ReleaseState): Promise<void> {
+async function cacheStart(rel: ReleaseState): Promise<void> {
+  const r = await postJson(`${cacheUrl}/__release/start`, { releaseId: rel.id, epoch: rel.epoch }, 2500);
+  if (r.status !== 200) throw new Error(r.body);
+}
+
+async function cacheEnd(rel: ReleaseState): Promise<void> {
+  // end 对迟到/重复通知天然幂等：缓存端按 epoch 匹配，旧轮通知不会误解新轮保护
+  await postJson(`${cacheUrl}/__release/end`, { releaseId: rel.id, epoch: rel.epoch }, 2500);
+}
+
+/** 终态交接：带重试地解除缓存保护；最终失败只记录事件，重启对账兜底，不回滚已落盘终态 */
+async function finishCacheRelease(rel: ReleaseState): Promise<void> {
+  if (!cacheUrl) return;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await cacheEnd(rel);
+      return;
+    } catch (err) {
+      logEvent(rel, 'cache_end_failed', String((err as Error).message ?? err));
+      await sleep(400);
+    }
+  }
+}
+
+async function getCacheActive(): Promise<ActiveReleaseView | null> {
+  try {
+    return await getJson<ActiveReleaseView>(`${cacheUrl}/__release/active`, 1800);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 提交前对齐缓存端 epoch 水位：控制端数据可能被清空/重建而缓存端仍保留历史轮次，
+ * 把本地序列抬到缓存已知最大 epoch 之上，保证新轮 epoch 在缓存视角严格单调，
+ * 不会被误判成旧轮迟到通知。
+ */
+async function alignEpochToCacheWatermark(): Promise<void> {
   if (!cacheUrl) return;
   try {
-    await postJson(`${cacheUrl}/__release/end`, { releaseId: rel.id }, 2000);
-  } catch (err) {
-    logEvent(rel, 'cache_end_failed', String((err as Error).message ?? err));
+    const w = await getJson<{ maxEpoch: number }>(`${cacheUrl}/__release/watermark`, 1800);
+    if (Number.isInteger(w.maxEpoch) && w.maxEpoch >= epochSeq) {
+      epochSeq = w.maxEpoch + 1;
+      saveEpochSeq();
+    }
+  } catch {
+    /* 缓存不可达时沿用本地序列，启动对账/重试兜底 */
   }
+}
+
+/**
+ * 启动对账：控制端崩溃可能发生在与缓存端的两个交接窗口——
+ * 1) 提交时 start 已发出但状态/应答丢失；2) complete/rollback 已落盘终态但 end 未发出。
+ * 重启后以本地落盘状态为准与缓存端对齐：
+ * - 本地有未结束发布：确保缓存端同 epoch 保护存在（重发 start 是幂等的，沿用首次 pin 集合）；
+ * - 本地为终态/无发布：解除缓存端任何残留或孤儿保护，恢复常态淘汰，下一轮才能提交。
+ * 缓存端暂时不可达时有限重试；仍失败则留给 /releases/reconcile-cache 或下一次操作兜底。
+ */
+async function reconcileCacheOnBoot(rel: ReleaseState | null): Promise<void> {
+  if (!cacheUrl) return;
+  const unfinished = rel && rel.status !== 'completed' && rel.status !== 'rolled_back' ? rel : null;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const view = await getCacheActive();
+    if (!view) {
+      await sleep(500);
+      continue;
+    }
+    try {
+      if (unfinished) {
+        if (view.active && view.epoch === unfinished.epoch) return;
+        if (view.active && (view.epoch ?? 0) < unfinished.epoch) {
+          // 缓存端仍锁在更早的孤儿轮次（上一轮终态 end 丢失）：先解旧保护再建本轮
+          await postJson(
+            `${cacheUrl}/__release/end`,
+            { releaseId: view.releaseId, epoch: view.epoch },
+            2000,
+          );
+        }
+        await cacheStart(unfinished);
+        return;
+      }
+      if (view.active) {
+        await postJson(
+          `${cacheUrl}/__release/end`,
+          { releaseId: view.releaseId, epoch: view.epoch },
+          2000,
+        );
+        if (rel) logEvent(rel, 'cache_reconciled', `重启对账：解除残留保护 epoch=${view.epoch}`);
+      }
+      return;
+    } catch (err) {
+      if (rel) logEvent(rel, 'cache_reconcile_failed', String((err as Error).message ?? err));
+      await sleep(500);
+    }
+  }
+  if (rel) logEvent(rel, 'cache_reconcile_failed', '缓存端持续不可达，待后续操作重试');
 }
 
 const server = startServer(async (req, res, url) => {
@@ -256,7 +366,7 @@ const server = startServer(async (req, res, url) => {
     }
     const config =
       rel.phase === 'rollback' ? baseline[nodeId]?.config ?? null : rel.targetConfigs[nodeId];
-    sendJson(res, 200, { fence: nr.lastAttemptFence ?? 0, config });
+    sendJson(res, 200, { fence: nr.lastAttemptFence ?? 0, epoch: rel.epoch, config });
     return;
   }
 
@@ -276,6 +386,18 @@ const server = startServer(async (req, res, url) => {
       return;
     }
     sendJson(res, 200, release);
+    return;
+  }
+
+  // ---- 手工触发缓存对账（值班兜底：启动时缓存端不可达的场景） ----
+  if (req.method === 'POST' && url.pathname === '/releases/reconcile-cache') {
+    await reconcileCacheOnBoot(release);
+    const view = cacheUrl ? await getCacheActive() : null;
+    sendJson(res, 200, {
+      ok: true,
+      localRelease: release ? { id: release.id, epoch: release.epoch, status: release.status } : null,
+      cache: view,
+    });
     return;
   }
 
@@ -310,6 +432,9 @@ const server = startServer(async (req, res, url) => {
       }
     }
 
+    // 对齐缓存端 epoch 水位，保证新轮次号全局单调
+    await alignEpochToCacheWatermark();
+
     // 捕获各节点当前配置；首次出现的节点写入全局基线（回退的最终目标）
     const snapshots: Record<string, NodeSnapshot> = {};
     let maxFence = 0;
@@ -333,6 +458,7 @@ const server = startServer(async (req, res, url) => {
 
     const rel: ReleaseState = {
       id: body.id ?? `rel-${Date.now()}`,
+      epoch: epochSeq++,
       createdAt: nowIso(),
       updatedAt: nowIso(),
       status: 'running',
@@ -355,22 +481,27 @@ const server = startServer(async (req, res, url) => {
       startSnapshots: snapshots,
       events: [],
     };
+    saveEpochSeq();
+    // 先把发布状态原子落盘：即使随后崩溃（缓存交接窗口），重启也能凭状态接手
+    release = rel;
+    logEvent(rel, 'submit', `批次 ${rel.batches.length} 个，节点 ${allNodes.length} 个，epoch=${rel.epoch}`);
+    persist(rel);
 
-    // 通知缓存端进入发布期：pin 住当前已驻留条目
+    // 通知缓存端进入发布期：pin 住当前已驻留条目。
+    // 失败不丢状态——重启对账或 reconcile-cache 会重试，期间代理保护闸门也不会误放配置。
     if (cacheUrl) {
       try {
-        const r = await postJson(`${cacheUrl}/__release/start`, { releaseId: rel.id }, 2000);
-        if (r.status !== 200) throw new Error(r.body);
+        await cacheStart(rel);
+        logEvent(rel, 'cache_protected', `缓存端保护生效 epoch=${rel.epoch}`);
       } catch (err) {
-        sendJson(res, 502, { error: `缓存端进入发布期失败: ${String((err as Error).message ?? err)}` });
+        sendJson(res, 502, {
+          error: `缓存端进入发布期失败: ${String((err as Error).message ?? err)}（状态已落盘，重启后自动对账重试）`,
+        });
         return;
       }
     }
 
-    release = rel;
-    logEvent(rel, 'submit', `批次 ${rel.batches.length} 个，节点 ${allNodes.length} 个`);
-    persist(rel);
-    // 自动推送第一批
+    // 自动推送第一批（保护已生效，代理侧闸门才会放行）
     for (const nr of rel.batches[0]) await pushToNode(rel, nr, rel.targetConfigs[nr.nodeId]);
     sendJson(res, 200, rel);
     return;
@@ -483,8 +614,9 @@ const server = startServer(async (req, res, url) => {
     }
     rel.status = 'completed';
     logEvent(rel, 'complete', '全部批次核实生效，发布完成');
+    // 先落盘终态再解除缓存保护：即便进程在交接窗口崩溃，重启对账也会补发 end
     persist(rel);
-    await notifyCacheReleaseEnd(rel);
+    await finishCacheRelease(rel);
     sendJson(res, 200, rel);
     return;
   }
@@ -507,8 +639,9 @@ const server = startServer(async (req, res, url) => {
     if (ok) {
       rel.status = 'rolled_back';
       logEvent(rel, 'rollback_done', '全部节点已恢复起始版本并核实');
+      // 先落盘终态再解除缓存保护：交接窗口崩溃后由重启对账补发 end
       persist(rel);
-      await notifyCacheReleaseEnd(rel);
+      await finishCacheRelease(rel);
     }
     sendJson(res, 200, { ok, release: rel });
     return;
@@ -518,23 +651,34 @@ const server = startServer(async (req, res, url) => {
 }, port);
 
 // 启动恢复：记录重启事件，不自动推送，由值班人员核实后续推/回退
+if (release && !Number.isInteger(release.epoch)) {
+  // 旧版本落盘的状态没有 epoch：补分配一个，保证缓存交接语义完整
+  release.epoch = epochSeq++;
+  saveEpochSeq();
+  persist(release);
+}
 if (release && (release.status === 'running' || release.status === 'paused')) {
   logEvent(release, 'control_restarted', `检测到未完成发布 ${release.id}，等待重新核实后续推`);
   persist(release);
 }
 
-waitHealthy(port || (server.address() as { port: number }).port).then(() => {
+// 启动即与缓存端对账：接手原轮保护，或按已落盘终态解除残留保护（崩溃交接恢复）
+const bootReconcile = reconcileCacheOnBoot(release);
+
+waitHealthy(port || (server.address() as { port: number }).port).then(async () => {
   const actual = (server.address() as { port: number }).port;
   try {
     fs.writeFileSync(path.join(dataDir, 'control.port'), String(actual));
   } catch {
     /* 忽略 */
   }
+  await bootReconcile;
   console.log(
     JSON.stringify({
       role: 'control',
       port: actual,
       activeRelease: active()?.id ?? null,
+      activeEpoch: active()?.epoch ?? null,
       registeredNodes: Object.keys(registry),
     }),
   );

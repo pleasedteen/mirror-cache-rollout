@@ -10,6 +10,7 @@
  *   pause / resume                暂停 / 继续
  *   complete                      全部核实后确认完成
  *   rollback                      回退到各节点起始版本
+ *   reconcile-cache               手工触发控制端与缓存端的保护状态对账（崩溃交接兜底）
  *   read --url <agent地址> --key <键>   手工向代理发起一次读取
  */
 import fs from 'node:fs';
@@ -87,16 +88,19 @@ async function main(): Promise<void> {
     case 'pause':
     case 'resume':
     case 'complete':
-    case 'rollback': {
+    case 'rollback':
+    case 'reconcile-cache': {
       const { status, body } = await call(`/releases/${cmd}`);
       if (status >= 400) {
         if (body && body.release) printStatus(body.release);
         fail(`${cmd} 被拒绝(${status}): ${body?.error ?? body}`);
       }
-      const rel = body.release ?? body;
       if (cmd === 'verify') console.log(body.ok ? '✔ 当前对象全部核实生效' : '… 仍有节点待确认');
-      else console.log(`✔ ${cmd} 完成`);
-      printStatus(rel);
+      else if (cmd === 'reconcile-cache') {
+        console.log('✔ 缓存对账完成:', JSON.stringify(body.cache));
+      } else console.log(`✔ ${cmd} 完成`);
+      const rel = body.release ?? body;
+      if (rel && rel.batches) printStatus(rel);
       break;
     }
     case 'read': {
@@ -106,7 +110,7 @@ async function main(): Promise<void> {
       break;
     }
     default:
-      fail(`未知命令: ${cmd ?? '(空)'}。可用: submit/status/push/verify/advance/pause/resume/complete/rollback/read`);
+      fail('未知命令: ' + (cmd ?? '(空)') + '。可用: submit/status/push/verify/advance/pause/resume/complete/rollback/reconcile-cache/read');
   }
 }
 

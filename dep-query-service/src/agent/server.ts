@@ -34,10 +34,17 @@ interface PersistedState {
   config: AgentConfig | null;
   /** 最近一次接受配置的时间，便于观察 */
   appliedAt: string | null;
+  /** 最近一次接受配置所属的缓存保护轮次（epoch） */
+  appliedEpoch: number | null;
 }
 
 const stateFile = path.join(dataDir, 'config.json');
-let state: PersistedState = readJsonOr<PersistedState>(stateFile, { fence: 0, config: null, appliedAt: null });
+let state: PersistedState = readJsonOr<PersistedState>(stateFile, {
+  fence: 0,
+  config: null,
+  appliedAt: null,
+  appliedEpoch: null,
+});
 
 const stats = {
   totalReads: 0,
@@ -46,19 +53,33 @@ const stats = {
   coalescedReads: 0,
   rejectedStaleConfigs: 0,
   rejectedStaleRequests: 0,
+  rejectedUnprotected: 0,
 };
 
 function persist(): void {
   atomicWriteJson(stateFile, state);
 }
 
+/** 向缓存端核实某轮保护是否已生效（控制端停机也能只读查询） */
+async function protectionActive(epoch: number): Promise<boolean> {
+  if (!cacheUrl) return false;
+  try {
+    const r = await request('GET', `${cacheUrl}/__release/active`, undefined, 1500);
+    if (r.status !== 200) return false;
+    const body = JSON.parse(r.body) as { active: boolean; epoch: number | null };
+    return body.active === true && body.epoch === epoch;
+  } catch {
+    return false;
+  }
+}
+
 /** 应用新配置：fence 必须严格递增，否则拒绝（迟到旧请求不可改动版本） */
-function applyConfig(fence: number, config: AgentConfig): boolean {
+function applyConfig(fence: number, config: AgentConfig, epoch: number | null): boolean {
   if (fence <= state.fence) {
     stats.rejectedStaleConfigs++;
     return false;
   }
-  state = { fence, config, appliedAt: new Date().toISOString() };
+  state = { fence, config, appliedAt: new Date().toISOString(), appliedEpoch: epoch };
   persist();
   return true;
 }
@@ -71,12 +92,32 @@ const server = startServer(async (req, res, url) => {
 
   // 控制端下发配置（也可由控制端直接调用）
   if (req.method === 'POST' && url.pathname === '/config') {
-    const body = await readJsonBody<{ fence: number; config: AgentConfig }>(req);
+    const body = await readJsonBody<{ fence: number; epoch?: number; config: AgentConfig }>(req);
     if (typeof body.fence !== 'number' || !body.config || !Array.isArray(body.config.routes)) {
-      sendJson(res, 400, { error: '需要 {fence:number, config:AgentConfig}' });
+      sendJson(res, 400, { error: '需要 {fence:number, epoch?:number, config:AgentConfig}' });
       return;
     }
-    const accepted = applyConfig(body.fence, body.config);
+    const epoch = typeof body.epoch === 'number' ? body.epoch : null;
+    if (body.fence <= state.fence) {
+      const reason = `过期 fence=${body.fence}，当前 fence=${state.fence}`;
+      sendJson(res, 409, { nodeId, accepted: false, fence: state.fence, reason });
+      return;
+    }
+    if (epoch !== null) {
+      if (state.appliedEpoch === epoch) {
+        // 同轮重发，保护已验证，放行
+      } else if (!(await protectionActive(epoch))) {
+        // 保护未生效：拒绝首批配置，控制端的 push/补推与代理拉取循环都会重试
+        sendJson(res, 503, {
+          nodeId,
+          accepted: false,
+          fence: state.fence,
+          reason: `epoch=${epoch} 的缓存保护尚未生效，暂缓应用`,
+        });
+        return;
+      }
+    }
+    const accepted = applyConfig(body.fence, body.config, epoch);
     sendJson(res, accepted ? 200 : 409, {
       nodeId,
       accepted,
@@ -177,8 +218,13 @@ async function pullLoop(): Promise<void> {
       await postJson(`${controlUrl}/nodes/register`, { nodeId, url: selfUrl }, 1500);
       const r = await request('GET', `${controlUrl}/configs/${encodeURIComponent(nodeId)}`, undefined, 1500);
       if (r.status === 200) {
-        const body = JSON.parse(r.body) as { fence: number; config: AgentConfig } | null;
-        if (body && body.fence > state.fence && body.config) applyConfig(body.fence, body.config);
+        const body = JSON.parse(r.body) as { fence: number; epoch?: number; config: AgentConfig } | null;
+        if (body && body.fence > state.fence && body.config) {
+          const epoch = typeof body.epoch === 'number' ? body.epoch : null;
+          // 拉取通道同样受保护闸门约束：未生效就等下一轮拉取，不提前应用
+          if (epoch !== null && state.appliedEpoch !== epoch && !(await protectionActive(epoch))) continue;
+          applyConfig(body.fence, body.config, epoch);
+        }
       }
     } catch {
       // 控制端停机：代理照常服务，忽略拉取失败
